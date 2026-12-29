@@ -1,0 +1,8 @@
+/.kiro/
+/.vscode/
+/Debug/
+/.claude/
+/build/
+/cmake-build-*/
+/Release/
+/out/
