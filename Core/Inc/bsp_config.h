@@ -8,6 +8,6 @@
 #define STP23_CALLBACK_NUM 8
 #define PRECISION_CIR 4  // 每度 4 个采样格
 #define DISTOV 1000
-#define TELEMETRY_PERIOD_MS 100U
+#define TELEMETRY_PERIOD_MS 5U
 
 #endif
