@@ -3,6 +3,7 @@ project(NavigationTests LANGUAGES C)
 enable_testing()
 add_executable(navigation_test navigation_test.c
     ../Core/Src/bsp.c ../User_Application/Src/navigation.c
+    ../User_Application/Src/navigation_can.c
     ../User_Algorithm/Src/data_treating.c ../User_Algorithm/Src/user_coord.c
     ../User_Algorithm/Src/user_distance_control.c
     ../User_Drives/User_Sensor/Src/user_stp23.c
@@ -20,13 +21,8 @@ target_link_libraries(navigation_test PRIVATE m)
 if(MINGW)
     target_link_options(navigation_test PRIVATE -static)
 endif()
-set(ESP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../EspBoard/EspBoard")
-if(EXISTS "${ESP_DIR}/Nv1.h")
-    enable_language(CXX)
-    target_sources(navigation_test PRIVATE esp_receiver.cpp)
-    target_compile_definitions(navigation_test PRIVATE CHECK_ESP)
-    target_include_directories(navigation_test PRIVATE "${ESP_DIR}")
-    target_compile_features(navigation_test PRIVATE cxx_std_11)
-endif()
+# esp_receiver.cpp is an NV2 fixture. Test NV3 at the H743 UART boundary.
 add_test(NAME navigation COMMAND navigation_test)
+add_test(NAME can_odometry COMMAND navigation_test can-odometry)
+add_test(NAME nv3_yaw COMMAND navigation_test nv3-yaw)
 add_test(NAME no_can_start COMMAND navigation_test fail-start)

@@ -1,8 +1,6 @@
 #include "bsp.h"
-#include "../../../NaviCan.h"
 #include <string.h>
 
-extern FDCAN_HandleTypeDef hfdcan2;
 extern UART_HandleTypeDef huart1, huart2, huart3, huart4;
 extern UART_HandleTypeDef huart5, huart6, huart7, huart8, hlpuart1;
 
@@ -12,52 +10,18 @@ DistanceControl user_distance_control;
 uint32_t navigation_tx_errors;
 static uint32_t last_report_ms;
 
-static uint8_t can_ready, heading_valid;
-static uint32_t heading_rx_ms;
-static int16_t heading_cdeg;
-
-static void Heading_Init(void) {
-    // 经典 CAN2，1 Mbps，仅接收底盘的 0x202，不发送心跳或运动指令。
-    const FDCAN_FilterTypeDef filter = {
-        .IdType = FDCAN_STANDARD_ID, .FilterIndex = 0,
-        .FilterType = FDCAN_FILTER_MASK, .FilterConfig = FDCAN_FILTER_TO_RXFIFO0,
-        .FilterID1 = CAN_GYROSCOPE_ID, .FilterID2 = 0x7ff
-    };
-    can_ready = hfdcan2.State == HAL_FDCAN_STATE_READY &&
-        HAL_FDCAN_ConfigFilter(&hfdcan2, &filter) == HAL_OK &&
-        HAL_FDCAN_ConfigGlobalFilter(&hfdcan2, FDCAN_REJECT, FDCAN_REJECT,
-                                     FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE) == HAL_OK &&
-        HAL_FDCAN_Start(&hfdcan2) == HAL_OK;
-}
-
-static void Heading_Poll(uint32_t now) {
-    // 只读已到达的帧，不等待 CAN。用本机时钟判断超时。
-    if (now - heading_rx_ms >= 10U) heading_valid = 0;
-    if (!can_ready) return;
-    uint32_t count = HAL_FDCAN_GetRxFifoFillLevel(&hfdcan2, FDCAN_RX_FIFO0);
-    while (count--) {
-        FDCAN_RxHeaderTypeDef h;
-        uint8_t data[64];
-        if (HAL_FDCAN_GetRxMessage(&hfdcan2, FDCAN_RX_FIFO0, &h, data) != HAL_OK) break;
-        if (h.Identifier != CAN_GYROSCOPE_ID || h.IdType != FDCAN_STANDARD_ID ||
-            h.RxFrameType != FDCAN_DATA_FRAME || h.FDFormat != FDCAN_CLASSIC_CAN ||
-            h.DataLength != FDCAN_DLC_BYTES_8) continue;
-        NaviHeading sample;
-        memcpy(&sample, data, sizeof sample);
-        // 直接检查浮点位模式，-Ofast 下也能排除 NaN、无穷大和超出 ±180° 的值。
-        uint32_t bits;
-        memcpy(&bits, &sample.heading_deg, sizeof bits);
-        if ((bits & 0x7fffffffU) > 0x43340000U) continue;
-        float deg = sample.heading_deg;
-        heading_cdeg = (int16_t)(deg * 100.0f + (deg < 0 ? -0.5f : 0.5f));
-        heading_rx_ms = now;
-        heading_valid = 1;
-    }
-}
-
 static void put16(uint8_t *p, uint16_t value) {
     p[0] = (uint8_t)value;
     p[1] = (uint8_t)(value >> 8);
+}
+
+static void put32(uint8_t *p, uint32_t value) {
+    put16(p, (uint16_t)value);
+    put16(p + 2, (uint16_t)(value >> 16));
+}
+
+static int16_t Centidegrees(float deg) {
+    return (int16_t)(deg * 100.0f + (deg < 0 ? -0.5f : 0.5f));
 }
 
 static uint16_t crc16(const uint8_t *data, unsigned size) {
@@ -81,24 +45,39 @@ static void Navigation_TestAngleTick(void *arg) {
 
 static void Navigation_Handle(void) {
     const uint32_t now = HAL_GetTick();
-    Heading_Poll(now);
+    NavigationCan_Poll(now);
     if (now - last_report_ms < TELEMETRY_PERIOD_MS) return;
     last_report_ms = now;
 
-    // NV2 小端短帧。发送完成前不可修改缓冲区。
-    static uint8_t frame[24] = {'N', 'V', 2};
-    _Static_assert(STP23_NUM == 8, "NV2 requires eight lasers");
+    // NV3 小端定长帧。发送完成前不可修改缓冲区。
+    static uint8_t frame[NV3_FRAME_SIZE] = {'N', 'V', 3};
+    _Static_assert(STP23_NUM == 8, "NV3 requires eight lasers");
     if (hlpuart1.gState != HAL_UART_STATE_READY) {
-        // 24 字节正常约 260 us 发完。到下一个 100 ms 周期仍忙，丢弃旧帧并恢复 TX。
+        // 50 字节正常约 543 us 发完。到下一个 5 ms 周期仍忙，丢弃旧帧并恢复 TX。
         ++navigation_tx_errors;
         if (hlpuart1.gState != HAL_UART_STATE_BUSY_TX ||
             HAL_UART_AbortTransmit(&hlpuart1) != HAL_OK) return;
     }
-    frame[3] = heading_valid;
+    const NavigationCan *c = &navigation_can;
+    frame[3] = (c->heading_valid ? NV3_HEADING_VALID : 0U) |
+               (c->pose_valid ? NV3_POSE_VALID : 0U) |
+               (c->pose_yaw_valid ? NV3_YAW_VALID : 0U) |
+               (c->state_valid ? NV3_VELOCITY_VALID : 0U);
     for (unsigned i = 0; i < STP23_NUM; ++i)
         put16(frame + 4 + 2 * i, (uint16_t)(user_stp23_num[i].distance + 0.5f));
-    put16(frame + 20, heading_valid ? (uint16_t)heading_cdeg : 0);
-    put16(frame + 22, crc16(frame, 22));
+    // 点云保留最新航向。云台朝向使用与 XY 同一底盘时刻的航向和相对角。
+    put16(frame + 20, c->heading_valid ? Centidegrees(c->heading.heading_deg) : 0);
+    put16(frame + 22, c->pose_valid ? Centidegrees(c->pose.heading_deg) : 0);
+    put32(frame + 24, c->pose_valid ? (uint32_t)c->pose.x_mm : 0);
+    put32(frame + 28, c->pose_valid ? (uint32_t)c->pose.y_mm : 0);
+    put32(frame + 32, c->pose_valid ? c->pose.sample_ms : 0);
+    uint32_t yaw_bits = 0;
+    if (c->pose_yaw_valid) memcpy(&yaw_bits, &c->yaw.yaw_deg, sizeof yaw_bits);
+    put32(frame + 36, yaw_bits);
+    put16(frame + 40, c->state_valid ? c->state.vx_current : 0);
+    put16(frame + 42, c->state_valid ? c->state.vy_current : 0);
+    put32(frame + 44, now);
+    put16(frame + 48, crc16(frame, 48));
     if (HAL_UART_Transmit_IT(&hlpuart1, frame, sizeof frame) != HAL_OK)
         ++navigation_tx_errors;
 }
@@ -119,5 +98,5 @@ void Navigation_Init(void) {
     last_report_ms = HAL_GetTick();
     if (loop_event_num >= MAX_LOOP_EVENT) Error_Handler();
     loop_event[loop_event_num++] = Navigation_Handle;
-    Heading_Init();
+    NavigationCan_Init();
 }
