@@ -1,5 +1,7 @@
 # NaviBoard H743 导航固件
 
+**AimuYcode 分支**使用 84 字节 NV4。接线、同步方式、状态位、测试和建图步骤见 [IMU 与编码器联调](AIMU.md)。下文 NV3 部分仅作为原字段布局和旧版本参考。
+
 本工程使用上一级 [NaviCan.h](../NaviCan.h) 定义的底盘反馈协议。目标为 STM32H743XIH6、25 MHz 外部晶振、LDO 供电、480 MHz 系统时钟。烧录前请核对实际核心板型号、供电和晶振。CubeMX 工程为 `NaviBoard-H743.ioc`。
 
 ## 构建

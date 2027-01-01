@@ -49,11 +49,11 @@ static void Navigation_Handle(void) {
     if (now - last_report_ms < TELEMETRY_PERIOD_MS) return;
     last_report_ms = now;
 
-    // NV3 小端定长帧。发送完成前不可修改缓冲区。
-    static uint8_t frame[NV3_FRAME_SIZE] = {'N', 'V', 3};
-    _Static_assert(STP23_NUM == 8, "NV3 requires eight lasers");
+    // NV4 retains the NV3 payload, followed by independent IMU telemetry.
+    static uint8_t frame[NV4_FRAME_SIZE] = {'N', 'V', 4};
+    _Static_assert(STP23_NUM == 8, "NV4 requires eight lasers");
     if (hlpuart1.gState != HAL_UART_STATE_READY) {
-        // 50 字节正常约 543 us 发完。到下一个 5 ms 周期仍忙，丢弃旧帧并恢复 TX。
+        // 84 字节正常约 912 us 发完。到下一个 5 ms 周期仍忙，丢弃旧帧并恢复 TX。
         ++navigation_tx_errors;
         if (hlpuart1.gState != HAL_UART_STATE_BUSY_TX ||
             HAL_UART_AbortTransmit(&hlpuart1) != HAL_OK) return;
@@ -72,12 +72,13 @@ static void Navigation_Handle(void) {
     put32(frame + 28, c->pose_valid ? (uint32_t)c->pose.y_mm : 0);
     put32(frame + 32, c->pose_valid ? c->pose.sample_ms : 0);
     uint32_t yaw_bits = 0;
-    if (c->pose_yaw_valid) memcpy(&yaw_bits, &c->yaw.yaw_deg, sizeof yaw_bits);
+    if (c->pose_yaw_valid) memcpy(&yaw_bits, &c->pose_yaw.yaw_deg, sizeof yaw_bits);
     put32(frame + 36, yaw_bits);
     put16(frame + 40, c->state_valid ? c->state.vx_current : 0);
     put16(frame + 42, c->state_valid ? c->state.vy_current : 0);
     put32(frame + 44, now);
-    put16(frame + 48, crc16(frame, 48));
+    NavigationCan_Extension(frame+48,now);
+    put16(frame + 82, crc16(frame, 82));
     if (HAL_UART_Transmit_IT(&hlpuart1, frame, sizeof frame) != HAL_OK)
         ++navigation_tx_errors;
 }

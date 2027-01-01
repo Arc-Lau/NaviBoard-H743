@@ -9,7 +9,7 @@ static UART_HandleTypeDef *ports[] = {
 };
 static DMA_HandleTypeDef dma[8];
 static uint32_t now, sends;
-static uint8_t packet[50];
+static uint8_t packet[NV4_FRAME_SIZE];
 FDCAN_HandleTypeDef hfdcan2 = {HAL_FDCAN_STATE_READY};
 static FDCAN_RxHeaderTypeDef rx;
 static uint8_t payload[8];
@@ -21,6 +21,8 @@ int HAL_FDCAN_ConfigFilter(FDCAN_HandleTypeDef *can, const FDCAN_FilterTypeDef *
     assert(f->FilterConfig == FDCAN_FILTER_TO_RXFIFO0);
     if (filters == 0) {
         assert(f->FilterType == FDCAN_FILTER_DUAL && f->FilterID1 == 0x202 && f->FilterID2 == 0x203);
+    } else if(filters==2) {
+        assert(f->FilterType==FDCAN_FILTER_DUAL && f->FilterID1==0x207 && f->FilterID2==0x208);
     } else {
         assert(f->FilterType == FDCAN_FILTER_DUAL && f->FilterID1 == 0x205 && f->FilterID2 == 0x206);
     }
@@ -33,7 +35,7 @@ int HAL_FDCAN_ConfigGlobalFilter(FDCAN_HandleTypeDef *can, unsigned a, unsigned 
     return HAL_OK;
 }
 int HAL_FDCAN_Start(FDCAN_HandleTypeDef *can) {
-    assert(can == &hfdcan2 && filters == 2);
+    assert(can == &hfdcan2 && filters == 3);
     started = !fail_start;
     return fail_start;
 }
@@ -128,7 +130,7 @@ static uint32_t get32(unsigned pos) {
     return get16(pos) | ((uint32_t)get16(pos + 2) << 16);
 }
 static void check_heading(unsigned valid, int angle) {
-    assert(!memcmp(packet, "NV\3", 3) && packet[3] == valid && (int16_t)get16(20) == angle);
+    assert(!memcmp(packet, "NV\4", 3) && packet[3] == valid && (int16_t)get16(20) == angle);
     printf("%u ms:", (unsigned)now);
     for (unsigned i = 0; i < sizeof packet; ++i) printf(" %02X", packet[i]);
     puts("");
@@ -159,7 +161,7 @@ int HAL_UART_Transmit_IT(UART_HandleTypeDef *port, uint8_t *data, uint16_t n) {
     // 校验包含 CRC 在内的整帧余数。线上 CRC 为小端，计算余数时先送高字节。
     uint16_t crc = 0xffff;
     for (unsigned i = 0; i < n; ++i) {
-        uint8_t b = packet[i < 48 ? i : 97 - i];
+        uint8_t b = packet[i < n-2U ? i : 2U*n-3U-i];
         for (unsigned bit = 0x80; bit; bit >>= 1) {
             int feedback = !!(crc & 0x8000U) ^ !!(b & bit);
             crc = (uint16_t)(crc << 1);
@@ -388,7 +390,42 @@ static void test_map(void) {
     assert(fabsf(x.x) < 1e-5f && fabsf(x.y - 1) < 1e-5f);
 }
 
+static float getfloat(unsigned offset){
+    float v;memcpy(&v,packet+offset,4);return v;
+}
+static void test_imu(void){
+    init_navigation();
+    uint32_t epoch=0xfffffffcU;
+    uint8_t xy[8];
+    Navi_PackPosition(xy,5,7,epoch);
+    for(unsigned i=0;i<3;i++){
+        uint32_t stamp=epoch+i*2;
+        uint8_t status[8]={100,0,0xb8,0x0b,(uint8_t)stamp,(uint8_t)(stamp>>8),3,i};
+        now=1+i*2;
+        receive_frame(0x202,&(NaviHeading){0,stamp},now);
+        receive_frame(0x203,&(NaviState){-1000,0,100+i},now);
+        if(!i)receive_frame(0x205,xy,now);
+        receive_frame(0x208,status,now);
+        receive_frame(0x207,&(NaviHeading){i==0?179:(i==1?-180:-179),stamp},now);
+        receive_frame(0x206,&(NaviGimbalYaw){100+i,stamp},now);
+    }
+    LOOP_EVENT_Handle();check_heading(15,0);
+    assert(packet[48]==15 && get16(50)==3000 && getfloat(56)==10 && getfloat(52)==-179);
+    assert(getfloat(36)==100 && getfloat(60)==102 && get32(68)==0 && getfloat(64)==0);
+    assert(fabsf(getfloat(72)-.004f)<.00001f && packet[81]==1);
+    now=7;
+    receive_frame(0x202,&(NaviHeading){0,2},now);
+    receive_frame(0x206,&(NaviGimbalYaw){104,2},now);
+    receive_frame(0x207,&(NaviHeading){-179,2},now);
+    receive_frame(0x208,(uint8_t[]){0,0,0,0,4,0,3,4},now);
+    now=10;LOOP_EVENT_Handle();assert(get32(68)==0);
+    receive_frame(0x208,(uint8_t[]){0,0,0,0,2,0,3,3},now);
+    now=15;LOOP_EVENT_Handle();assert(getfloat(64)==-2 && get32(68)==2);
+    now=20;LOOP_EVENT_Handle();assert(packet[48]==0 && packet[80]==255);
+    puts("PASS: NV4 alignment, +/-180 and clock wrap, old pose Yaw, velocity, mismatched status, timeout");
+}
 int main(int argc, char **argv) {
+    if(argc==2 && !strcmp(argv[1],"nv4-imu")){test_imu();return 0;}
     if (argc == 2 && strcmp(argv[1], "nv3-yaw") == 0) {
         test_nv3_yaw();
         return 0;
